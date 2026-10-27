@@ -360,6 +360,7 @@ The library provides some environment variables, which may be useful:
         - `queue`: after a network wait of the unordered kernels times out, a short timed flush of the waiting warp's GIN context prints whether this rank's NIC had completed every write posted on it (`NIC drained: 1`) or still held some (`0`). GIN flush timeouts then also print the context id and wait one second before trapping
         - `token_integrity`: checks that each dispatched and combined token is valid. The check is best effort. It adds a few percent to the dispatch and combine time, so use it only when you debug
         - `token_sync`: checks that the synchronization resources of DeepEP are in the expected state, and stops with an error if one is not. It adds a small amount of latency, so use it only when you debug
+        - `abort_flag`: the unordered kernels read the abort flag of the NCCL communicator in their wait loops and stop with a report when it is set, instead of waiting for the timeout. It needs NCCL 2.33.0 or newer. It adds a small amount of time to the combine, so it is off by default
     - `EP_USE_NVIDIA_TOOLS`: `0` or `1`, skip internal profiling when running under external NVIDIA tools, `0` by default
     - `EP_DISABLE_BARRIER_PROFILING`: `0` or `1`, disable barrier-based communication profiling in benchmarks, `0` by default
 - Build
