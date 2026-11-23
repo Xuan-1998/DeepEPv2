@@ -85,11 +85,16 @@ __device__ __forceinline__ std::pair<int, ncclGinResourceSharingMode> get_qp_mod
     }
 }
 
-template <int kNumRanks, int kNumSMs, int kNumThreads, int64_t kNumTimeoutCycles, int kTag = kDeviceBarrierTag>
+template <int kNumRanks, int kNumSMs, int kNumThreads, int64_t kNumTimeoutCycles, int kTag = kDeviceBarrierTag,
+          typename coop_t = ncclCoopCta>
 __forceinline__ __device__ void nvlink_barrier_wo_local_sync(
     const handle::NCCLGin& gin,
     const layout::WorkspaceLayout& workspace,
     const int& rank_idx, const int& sm_idx, const int& thread_idx) {
+    // With `ncclCoopWarp` only the calling warp takes part and `thread_idx` is its lane
+    constexpr bool kIsWarp = std::is_same_v<coop_t, ncclCoopWarp>;
+    EP_STATIC_ASSERT((kIsWarp or std::is_same_v<coop_t, ncclCoopCta>), "Unsupported coop scope");
+
     // This barrier only uses 1 SM
     if (kNumSMs > 1 and sm_idx > 0)
         return;
@@ -98,13 +103,23 @@ __forceinline__ __device__ void nvlink_barrier_wo_local_sync(
     const int status = static_cast<int>((*workspace.get_nvl_barrier_counter_ptr()) & 3);
     const int phase = status & 1, sign = status >> 1;
 
-    EP_STATIC_ASSERT(kNumRanks <= kNumThreads, "Insufficient threads");
+    EP_STATIC_ASSERT(kIsWarp or kNumRanks <= kNumThreads, "Insufficient threads");
     if (thread_idx < kNumRanks) {
         const auto dst_ptr =
             gin.get_sym_ptr<ncclTeamTagLsa>(workspace.get_nvl_barrier_signal_ptr(phase), thread_idx);
         ptx::red_add_rel_sys(dst_ptr, sign ? -1 : 1);
     }
-    __syncthreads();
+    if constexpr (kIsWarp) {
+        #pragma unroll
+        for (int j = 1; j < math::constexpr_ceil_div(kNumRanks, 32); ++ j) {
+            if (const int i = j * 32 + thread_idx; i < kNumRanks)
+                ptx::red_add_rel_sys(gin.get_sym_ptr<ncclTeamTagLsa>(workspace.get_nvl_barrier_signal_ptr(phase), i),
+                                     sign ? -1 : 1);
+        }
+        __syncwarp();
+    } else {
+        __syncthreads();
+    }
 
     // NOTES: we need `2^64 / 1e6 / 3600 / 24 / 365 = 571000` years to make the counter overflow (1 barrier per us)
     // Add the phase counter
@@ -126,6 +141,8 @@ __forceinline__ __device__ void nvlink_barrier_wo_local_sync(
         }
         return false;
     });
+    if constexpr (kIsWarp)
+        __syncwarp();
 }
 
 template <int kNumRanks, int kNumSMs, int kNumThreads, int kNumQPs, int64_t kNumTimeoutCycles,
