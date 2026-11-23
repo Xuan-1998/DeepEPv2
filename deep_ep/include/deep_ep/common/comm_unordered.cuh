@@ -166,9 +166,63 @@ __device__ __forceinline__ int get_per_part_signal_id(
                sm_idx, channel_in_sm_idx) * kNumParts + part_idx;
 }
 
+// The part of a barrier a call runs. A caller that sends the signals of two barriers before it waits on either runs
+// `kSignal` of each, then `kWait` of each
+enum class BarrierPart { kAll, kSignal, kWait };
+
+// `nvlink_barrier_wo_local_sync` of comm.cuh run by one warp, in two parts: `kSignal` sends this rank's signals and
+// returns the barrier status, and `kWait` takes that status and waits for the peers' signals
+// NOTE: keep in sync with comm::nvlink_barrier_wo_local_sync
+template <int kNumRanks, int64_t kNumTimeoutCycles, int kTag, BarrierPart kPart>
+__forceinline__ __device__ int nvlink_barrier_warp(
+    const handle::NCCLGin& gin,
+    const layout::WorkspaceLayout& workspace,
+    const int& rank_idx, const int& lane_idx, int status = 0) {
+    EP_STATIC_ASSERT(kPart != BarrierPart::kAll, "The warp barrier runs as a signal part and a wait part");
+
+    // Read the current barrier phase first. The wait part gets the status the signal part returned
+    if constexpr (kPart == BarrierPart::kSignal)
+        status = static_cast<int>((*workspace.get_nvl_barrier_counter_ptr()) & 3);
+    const int phase = status & 1, sign = status >> 1;
+
+    if constexpr (kPart == BarrierPart::kSignal) {
+        #pragma unroll
+        for (int j = 0; j < math::constexpr_ceil_div(kNumRanks, 32); ++ j) {
+            if (const int i = j * 32 + lane_idx; i < kNumRanks) {
+                const auto dst_ptr =
+                    gin.get_sym_ptr<ncclTeamTagLsa>(workspace.get_nvl_barrier_signal_ptr(phase), i);
+                ptx::red_add_rel_sys(dst_ptr, sign ? -1 : 1);
+            }
+        }
+        __syncwarp();
+
+        // Add the phase counter
+        if (lane_idx == 0)
+            atomicAdd(workspace.get_nvl_barrier_counter_ptr(), 1);
+    } else {
+        // Check timeout
+        const auto target = sign ? 0 : kNumRanks;
+        timeout_while<kNumTimeoutCycles>(lane_idx == 0, [=](const bool& is_last_check) {
+            const auto signal = ptx::ld_acquire_sys<int>(workspace.get_nvl_barrier_signal_ptr(phase));
+            if (signal == target)
+                return true;
+
+            if (is_last_check) {
+                printf("DeepEP NVLink barrier timeout, tag: %d, nvl: %d, thread: %d, "
+                       "status: %d, signal: %d, phase: %d, target: %d, counter: %llu\n",
+                       kTag, rank_idx, lane_idx, status, signal, phase, target,
+                       *workspace.get_nvl_barrier_counter_ptr());
+            }
+            return false;
+        });
+        __syncwarp();
+    }
+    return status;
+}
+
 template <int kNumRanks, int kNumSMs, int kNumThreads, int kNumQPs, int64_t kNumTimeoutCycles,
           typename team_t, int kTag = kDeviceBarrierTag,
-          bool kFlushStores = true,
+          bool kFlushStores = true, BarrierPart kPart = BarrierPart::kAll,
           int kNumWarps = kNumThreads / 32>
 __forceinline__ __device__ void gin_barrier_wo_local_sync(
     const ncclDevComm_t& nccl_dev_comm,
@@ -177,6 +231,7 @@ __forceinline__ __device__ void gin_barrier_wo_local_sync(
     const auto global_warp_idx = sm_idx * kNumWarps + (thread_idx / 32);
     const int& rank_idx = (std::is_same_v<team_t, ncclTeamTagWorld>) ? scaleup_rank_idx : scaleout_rank_idx;
     const int num_qps = kNumQPs == kFlushAllAllocatedQPs ? nccl_dev_comm.ginContextCount : kNumQPs;
+    EP_STATIC_ASSERT(kPart == BarrierPart::kAll or not kFlushStores, "Only a whole barrier flushes");
 
     // Flush all QPs by all SMs (only needed for release semantics)
     if constexpr (kFlushStores) {
@@ -204,32 +259,35 @@ __forceinline__ __device__ void gin_barrier_wo_local_sync(
         // So on receiver R, each of the (kNumRanks - 1) slots gets exactly +1 from a
         // distinct sender, and the wait side just iterates all slots looking for one
         // increment per slot.
-        for (int i = thread_idx; i < kNumRanks; i += kNumThreads) {
-            if (i == rank_idx) continue;
-            const auto sig = static_cast<ncclGinSignal_t>((rank_idx < i) ? rank_idx : (rank_idx - 1));
-            gin.signal(team, i, ncclGin_SignalInc{sig});
+        if constexpr (kPart != BarrierPart::kWait) {
+            for (int i = thread_idx; i < kNumRanks; i += kNumThreads) {
+                if (i == rank_idx) continue;
+                const auto sig = static_cast<ncclGinSignal_t>((rank_idx < i) ? rank_idx : (rank_idx - 1));
+                gin.signal(team, i, ncclGin_SignalInc{sig});
+            }
         }
+        if constexpr (kPart != BarrierPart::kSignal) {
+            for (int i = thread_idx; i < kNumRanks - 1; i += kNumThreads) {
+                const auto signal_idx = static_cast<ncclGinSignal_t>(i);
+                const auto shadow_ptr = gin.getSignalShadowPtr(signal_idx);
+                const auto target = ++(*shadow_ptr);
 
-        for (int i = thread_idx; i < kNumRanks - 1; i += kNumThreads) {
-            const auto signal_idx = static_cast<ncclGinSignal_t>(i);
-            const auto shadow_ptr = gin.getSignalShadowPtr(signal_idx);
-            const auto target = ++(*shadow_ptr);
-
-            // Wait through NCCL's own API: it compares within `kNumSignalBits` so the signal
-            // wrapping is handled and reports a timeout.
-            // The timeout overload needs NCCL >= 2.31.2
-            if (gin.waitSignal(ncclCoopThread(), signal_idx, target, kNumSignalBits,
-                               cuda::memory_order_acquire,
-                               static_cast<uint64_t>(kNumTimeoutCycles)) != ncclSuccess) {
-                printf("DeepEP Gin barrier timeout, tag: %d, scaleout: %d, scaleup: %d, thread: %d, "
-                       "slot: %d, target: %lu\n", kTag, scaleout_rank_idx, scaleup_rank_idx, thread_idx,
-                       static_cast<int>(signal_idx), target);
-                report_gin_queue(gin, scaleout_rank_idx, scaleup_rank_idx);
-                // Wait another 1 second to let all threads print information and
-                // trap similar to timeout_while
-                const auto stop = clock64() + kNumOneSecCycles;
-                while (clock64() < stop) {}
-                ptx::trap();
+                // Wait through NCCL's own API: it compares within `kNumSignalBits` so the signal
+                // wrapping is handled and reports a timeout.
+                // The timeout overload needs NCCL >= 2.31.2
+                if (gin.waitSignal(ncclCoopThread(), signal_idx, target, kNumSignalBits,
+                                   cuda::memory_order_acquire,
+                                   static_cast<uint64_t>(kNumTimeoutCycles)) != ncclSuccess) {
+                    printf("DeepEP Gin barrier timeout, tag: %d, scaleout: %d, scaleup: %d, thread: %d, "
+                           "slot: %d, target: %lu\n", kTag, scaleout_rank_idx, scaleup_rank_idx, thread_idx,
+                           static_cast<int>(signal_idx), target);
+                    report_gin_queue(gin, scaleout_rank_idx, scaleup_rank_idx);
+                    // Wait another 1 second to let all threads print information and
+                    // trap similar to timeout_while
+                    const auto stop = clock64() + kNumOneSecCycles;
+                    while (clock64() < stop) {}
+                    ptx::trap();
+                }
             }
         }
     }
