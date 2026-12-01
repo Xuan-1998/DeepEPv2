@@ -116,17 +116,16 @@ NCCLSymmetricMemoryContext::NCCLSymmetricMemoryContext(const int64_t& nccl_comm,
             const int requested = (this->num_allocated_qps == 0)
                 ? elastic::gin_alloc::kDefaultGinContextCnt
                 : this->num_allocated_qps;
+            const int max_ctx = elastic::gin_alloc::max_gin_context_cnt_for_rail(num_rdma_ranks);
             int ctx = requested;
             if (ctx < elastic::gin_alloc::kMinGinContextCnt)
                 ctx = elastic::gin_alloc::kMinGinContextCnt;
-            if (ctx > elastic::gin_alloc::kMaxGinContextCnt)
-                ctx = elastic::gin_alloc::kMaxGinContextCnt;
+            if (ctx > max_ctx)
+                ctx = max_ctx;
             if (ctx != requested)
-                printf("[WARN] DeepEP clamped num_allocated_qps from %d to %d: the unordered "
-                       "GIN layout supports [%d, %d] contexts (one GIN context supplies one QP)\n",
-                       requested, ctx,
-                       elastic::gin_alloc::kMinGinContextCnt,
-                       elastic::gin_alloc::kMaxGinContextCnt);
+                printf("[WARN] DeepEP clamped num_allocated_qps from %d to %d: the unordered GIN layout "
+                       "supports [%d, %d] GIN contexts on a rail of %d ranks\n",
+                       requested, ctx, elastic::gin_alloc::kMinGinContextCnt, max_ctx, num_rdma_ranks);
             return ctx;
         };
 

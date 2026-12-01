@@ -280,9 +280,9 @@ class ElasticBuffer:
             num_allocated_qps: the number of QPs to allocate for RDMA. One GIN context supplies
                 one QP, so this is also the GIN context count. Pass 0 for automatic, which
                 resolves per hybrid kernel mode (see `EP_HYBRID_KERNEL`):
-                  - unordered (default): 11 QPs and 21 signals per QP, for the balance
-                    between token batch size and the number of QPs. An explicit value
-                    is clamped into [2, 17] with a warning. Requesting fewer
+                  - unordered (default): 13 QPs and 17 signals per QP, one data QP per SM
+                    at 12 SMs. An explicit value is clamped into [2, 41], and to
+                    256 / (rail ranks + 1), with a warning. Requesting fewer
                     QPs gives each context more signals.
                   - ordered: 129 QPs. This mode signals through VA/strong signals rather than
                     the indexed-signal budget, so any explicit value passes through
