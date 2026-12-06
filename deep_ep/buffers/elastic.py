@@ -345,6 +345,8 @@ class ElasticBuffer:
         hybrid_kernel = os.environ.get('EP_HYBRID_KERNEL') or 'unordered'
         assert hybrid_kernel in ('ordered', 'unordered'), \
             f'EP_HYBRID_KERNEL must be `ordered` or `unordered`, got `{hybrid_kernel}`'
+        self.use_unordered_small_batch_shape = (num_max_tokens_per_rank, hidden, num_topk) if (
+            hybrid_kernel == 'unordered' and 0 < num_max_tokens_per_rank <= 256 and hidden > 0 and num_topk > 0) else (0, 0, 0)
 
         # Automatic maximum QP count allowed
         # TODO(tianr22): revise the QP count in consideration of Engram
@@ -1024,6 +1026,7 @@ class ElasticBuffer:
                                         async_with_compute_stream, allocate_on_comm_stream,
                                         do_handle_copy, do_cpu_sync, do_expand,
                                         do_zero_padding,
+                                        self.use_unordered_small_batch_shape,
                                         use_tma_aligned_col_major_sf)
 
         # Create handle
@@ -1136,5 +1139,6 @@ class ElasticBuffer:
                                  previous_event_before_epilogue,
                                  async_with_compute_stream,
                                  allocate_on_comm_stream,
+                                 self.use_unordered_small_batch_shape,
                                  handle.do_expand)
         return combined_x, combined_topk_weights, EventOverlap(event)

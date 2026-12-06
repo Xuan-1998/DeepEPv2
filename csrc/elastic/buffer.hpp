@@ -118,6 +118,9 @@ public:
         // Workspace is aligned to 2 MB so that it sits cleanly at the front of the GPU segment
         const auto num_workspace_bytes = math::align<int64_t>(
             layout::WorkspaceLayout::get_num_bytes(), symmetric::kNumAlignmentBytes);
+        // The small-batch slots of the unordered kernels follow the shared layout in the aligned workspace
+        EP_HOST_ASSERT(not elastic::use_unordered_hybrid_kernel() or
+                       layout::WorkspaceLayoutUnordered::get_num_bytes() <= num_workspace_bytes);
 
         // Create NCCL symmetric memory context
         // Symmetric memory layout: [[[Workspace] GPU buffer] CPU buffer]
@@ -732,6 +735,16 @@ public:
             num_scaleout_ranks, num_scaleup_ranks,
             is_scaleup_nvlink, allow_multiple_reduction);
 
+        // A buffer whose capacity selects the small-batch mode of the unordered kernels also needs its
+        // four regions: two combine halves followed by two dispatch halves
+        if (elastic::use_unordered_hybrid_kernel() and num_scaleout_ranks > 1 and
+            num_max_tokens_per_rank <= elastic::kSmallBatchMaxTokens)
+            return math::align(std::max({num_dispatch_bytes, num_combine_bytes,
+                                         elastic::get_small_batch_buffer_bytes<ElasticBuffer>(
+                                             num_max_tokens_per_rank, hidden, num_topk, num_scaleout_ranks, num_scaleup_ranks,
+                                             is_scaleup_nvlink, allow_multiple_reduction)}),
+                               symmetric::kNumAlignmentBytes);
+
         // Return the maximum of those layouts, aligned to 2 MB
         return math::align(std::max(num_dispatch_bytes, num_combine_bytes), symmetric::kNumAlignmentBytes);
     }
@@ -776,6 +789,7 @@ public:
              const bool& allocate_on_comm_stream,
              const bool& do_handle_copy, const bool& do_cpu_sync,
              const bool& do_expand, const bool& do_zero_padding,
+             const std::tuple<int, int, int>& use_unordered_small_batch_shape,
              const bool& use_tma_aligned_col_major_sf) const {
         // Check SM count
         EP_HOST_ASSERT(num_sms > 0);
@@ -898,6 +912,14 @@ public:
                 {nccl_context->num_scaleup_ranks}, at::TensorOptions(torch::kCUDA).dtype(torch::kInt));
         }
 
+        // Small-batch (decode) mode of the unordered kernels, chosen by the buffer's capacity and shape at
+        // construction (`use_unordered_small_batch_shape`), never by this call's bound
+        const auto use_unordered_small_batch = elastic::get_small_batch_args<ElasticBuffer>(
+            nccl_context->use_unordered_hybrid_kernel, use_unordered_small_batch_shape, /*is_dispatch=*/true,
+            num_max_tokens_per_rank, hidden, num_topk,
+            nccl_context->num_scaleout_ranks, nccl_context->num_scaleup_ranks,
+            nccl_context->is_scaleup_nvlink, allow_multiple_reduction, num_gpu_buffer_bytes, workspace);
+
         // Decide number of channels by shared memory consumption
         // Only for hybrid version
         int num_channels_per_sm = 1, num_channels = 1;
@@ -925,6 +947,10 @@ public:
                                "dispatch TMA pool exceeds the shared-memory budget");
                 if (not prefer_overlap_with_compute)
                     num_channels_per_sm = std::min<int>(num_channels_per_sm, 4);
+                // Small batch: 3 channels per SM from 16 SMs on, else at most 4
+                if (use_unordered_small_batch)
+                    num_channels_per_sm = std::min<int>(
+                        num_channels_per_sm, num_sms >= 16 ? elastic::kSmallBatchChannelsPerSMFrom16SMs : 4);
                 // `with_notify` is pinned so that a cached dispatch derives the same count as its handle
                 if (num_sms > 0 and nccl_context->gin_config_unordered.gin_indexed_signals_cnt > 0) {
                     if (get_env<int>("EP_BUFFER_DEBUG"))
@@ -932,6 +958,16 @@ public:
                     num_channels_per_sm = elastic::gin_alloc::constexpr_channels_per_sm(
                         nccl_context->gin_config_unordered.gin_indexed_signals_cnt,
                         num_sms, num_qps, /*with_notify=*/true, num_channels_per_sm);
+                    // Small batch indexes the dispatch and combine signals by call parity: 4 ids per
+                    // channel in a context instead of `num_parts`
+                    if (use_unordered_small_batch) {
+                        const auto num_signals = nccl_context->gin_config_unordered.gin_indexed_signals_cnt;
+                        while (num_channels_per_sm > 1 and
+                               4 * elastic::gin_alloc::channels_per_context(num_sms, num_qps - 1, num_channels_per_sm) > num_signals)
+                            -- num_channels_per_sm;
+                        EP_HOST_ASSERT(4 * elastic::gin_alloc::channels_per_context(num_sms, num_qps - 1, num_channels_per_sm) <= num_signals and
+                                       "GIN signal budget cannot host the small-batch signals; reduce --num-sms");
+                    }
                     if (get_env<int>("EP_BUFFER_DEBUG"))
                         printf("[DEBUG] DeepEP GIN resolved channels per SM: %d\n", num_channels_per_sm);
                 }
@@ -941,6 +977,13 @@ public:
                                combine_token_layout.get_num_bytes<true, int64_t>() +
                            elastic::ProxyRingLayout::get_num_bytes(num_channels_per_sm,
                                                                    elastic::kProxyRingDepthDefault) >
+                       num_smem_bytes)
+                    -- num_channels_per_sm;
+                // Small batch runs at least two scale-up warps per channel, each with its own buffer, and
+                // smaller proxy rings
+                while (use_unordered_small_batch and num_channels_per_sm > 1 and
+                       static_cast<int64_t>(3 * num_channels_per_sm) * combine_token_layout.get_num_bytes<true, int64_t>() +
+                           elastic::ProxyRingLayout::get_num_bytes(num_channels_per_sm, elastic::kProxyRingDepthSmallBatch) >
                        num_smem_bytes)
                     -- num_channels_per_sm;
                 EP_HOST_ASSERT(num_channels_per_sm >= 1 and
@@ -1090,6 +1133,7 @@ public:
                 .gin_indexed_signals_cnt = nccl_context->gin_config_unordered.gin_indexed_signals_cnt,
                 .double_buffer_forward = not prefer_overlap_with_compute,
                 .allow_multiple_reduction = allow_multiple_reduction, .do_expand = do_expand};
+            unordered_args.use_unordered_small_batch = use_unordered_small_batch;
         }
 
         // Do dispatch into the buffers (with SM limitation)
@@ -1261,6 +1305,7 @@ public:
                                       num_channels,
                                       do_expand, cached_mode,
                                       do_zero_padding,
+                                      use_unordered_small_batch,
                                       comm_stream);
 
         // Stream control
@@ -1314,6 +1359,7 @@ public:
             const std::optional<EventHandle>& previous_event_before_epilogue,
             const bool& async_with_compute_stream,
             const bool& allocate_on_comm_stream,
+            const std::tuple<int, int, int>& use_unordered_small_batch_shape,
             const bool& use_expanded_layout) const {
         // Check SM count
         EP_HOST_ASSERT(num_sms > 0);
@@ -1376,6 +1422,14 @@ public:
                                                nccl_context->num_scaleout_ranks, nccl_context->num_scaleup_ranks,
                                                nccl_context->is_scaleup_nvlink, allow_multiple_reduction) <= num_buffer_bytes);
 
+        // Small-batch (decode) mode of the unordered kernels, chosen by the buffer's capacity and shape at
+        // construction (`use_unordered_small_batch_shape`), never by this call's bound
+        const auto use_unordered_small_batch = elastic::get_small_batch_args<ElasticBuffer>(
+            nccl_context->use_unordered_hybrid_kernel, use_unordered_small_batch_shape, /*is_dispatch=*/false,
+            num_max_tokens_per_rank, hidden, num_topk,
+            nccl_context->num_scaleout_ranks, nccl_context->num_scaleup_ranks,
+            nccl_context->is_scaleup_nvlink, allow_multiple_reduction, num_gpu_buffer_bytes, workspace);
+
         // Optional configs and metadata for hybrid combine
         int num_channels = 1;
         int* token_metadata_at_forward_ptr = nullptr;
@@ -1418,6 +1472,8 @@ public:
                 .token_map_at_dispatch = token_map_at_dispatch_ptr,
                 .num_combined_tokens = num_combined_tokens,
                 .num_channels = num_channels};
+            unordered_args.use_unordered_small_batch = use_unordered_small_batch;
+            unordered_args.gin_indexed_signals_cnt = nccl_context->gin_config_unordered.gin_indexed_signals_cnt;
         }
 
         // Push data into remote buffers

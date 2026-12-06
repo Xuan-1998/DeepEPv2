@@ -90,6 +90,9 @@ public:
                 args.num_max_tokens_per_rank,
                 args.num_experts, args.num_topk, args.expert_alignment,
                 args.num_qps, args.num_timeout_cycles);
+        } else if (args.unordered->use_unordered_small_batch) {
+            header_name = "hybrid_dispatch_unordered_sb";
+            func_name = get_small_batch_dispatch_func_name(args);
         } else {
             header_name = "hybrid_dispatch_unordered";
             func_name = fmt::format("hybrid_unordered_dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
@@ -155,6 +158,8 @@ static void __instantiate_kernel() {{
                 args.workspace, args.mapped_host_workspace,
                 args.scaleout_rank_idx, args.scaleup_rank_idx
             ));
+        } else if (args.unordered->use_unordered_small_batch) {
+            launch_small_batch_dispatch(kernel, config, args);
         } else {
             EP_CUDA_UNIFIED_CHECK(jit::launch_kernel(
                 kernel, config,
@@ -308,11 +313,15 @@ public:
         int num_recv_tokens;
         int recv_sf_token_stride, recv_sf_hidden_stride;
         int scaleout_rank_idx, scaleup_rank_idx;
+        // Small-batch copy epilogue, see `dispatch_copy_epilogue_unordered_sb.cuh`
+        std::optional<UnorderedSmallBatchArgs> use_unordered_small_batch;
 
         jit::LaunchArgs launch_args;
     };
 
     static std::string generate_impl(const Args& args) {
+        if (args.use_unordered_small_batch)
+            return get_small_batch_copy_epilogue_code(args);
         return fmt::format(R"(
 #include <deep_ep/impls/dispatch_copy_epilogue.cuh>
 
@@ -332,6 +341,8 @@ static void __instantiate_kernel() {{
     }
 
     static void launch_impl(const jit::KernelHandle& kernel, const jit::LaunchConfigHandle& config, Args args) {
+        if (args.use_unordered_small_batch)
+            return launch_small_batch_copy_epilogue(kernel, config, args);
         EP_CUDA_UNIFIED_CHECK(jit::launch_kernel(kernel, config,
                                                  args.buffer, args.workspace,
                                                  args.psum_num_recv_tokens_per_scaleup_rank,
@@ -364,6 +375,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
                                           const int& num_channels,
                                           const bool& do_expand, const bool& cached_mode,
                                           const bool& do_zero_padding,
+                                          const std::optional<UnorderedSmallBatchArgs>& use_unordered_small_batch,
                                           const at::cuda::CUDAStream& stream) {
     // Maximize shared memory utilization
     const auto token_layout = layout::TokenLayout(num_hidden_bytes, num_sf_packs * sizeof(sf_pack_t), num_topk, true);
@@ -390,6 +402,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
         .num_recv_tokens = num_recv_tokens,
         .recv_sf_token_stride = recv_sf_token_stride, .recv_sf_hidden_stride = recv_sf_hidden_stride,
         .scaleout_rank_idx = scaleout_rank_idx, .scaleup_rank_idx = scaleup_rank_idx,
+        .use_unordered_small_batch = use_unordered_small_batch,
         .launch_args = jit::LaunchArgs(num_sms, num_threads, num_smem_bytes, 1, false, true)};
     const auto code = DispatchCopyEpilogueRuntime::generate(args);
     const auto runtime = jit::compiler->build("dispatch_copy_epilogue", code);

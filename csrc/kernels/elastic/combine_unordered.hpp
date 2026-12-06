@@ -10,6 +10,9 @@
 //
 // THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+#include <optional>
+
+#include "small_batch_unordered.hpp"
 
 namespace deep_ep::elastic {
 
@@ -26,6 +29,10 @@ struct UnorderedCombineExtendedArgs {
     // the unordered TX and RX layouts are the same, so copying into the user's tensor requires knowing where
     // the combine kernel placed each partial, which is tightly coupled to the combine internals
     int num_channels;
+    // Small-batch variant, see `hybrid_combine_unordered_sb.cuh`. The buffer decides it from its capacity
+    std::optional<UnorderedSmallBatchArgs> use_unordered_small_batch;
+    // Small batch: GIN indexed-signal budget (the kernel derives its parity-indexed signal ids from it)
+    int gin_indexed_signals_cnt = 0;
 };
 
 }  // namespace deep_ep::elastic
