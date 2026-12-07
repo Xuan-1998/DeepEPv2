@@ -935,7 +935,7 @@ public:
                 num_smem_bytes / combine_token_layout.get_num_bytes<true>(),
                 num_channels_per_sm);
             if (nccl_context->use_unordered_hybrid_kernel) {
-                const int dispatch_buffers_per_channel = prefer_overlap_with_compute
+                const int dispatch_buffers_per_channel = prefer_overlap_with_compute and not use_unordered_small_batch
                     ? kNumDispatchSendBuffers + 1
                     : kNumDispatchBuffersPerChannel;
                 num_channels_per_sm = std::min<int>(
@@ -1131,7 +1131,7 @@ public:
             unordered_args = {
                 .token_map_at_dispatch = token_map_at_dispatch_ptr,
                 .gin_indexed_signals_cnt = nccl_context->gin_config_unordered.gin_indexed_signals_cnt,
-                .double_buffer_forward = not prefer_overlap_with_compute,
+                .double_buffer_forward = not prefer_overlap_with_compute or use_unordered_small_batch.has_value(),
                 .allow_multiple_reduction = allow_multiple_reduction, .do_expand = do_expand};
             unordered_args.use_unordered_small_batch = use_unordered_small_batch;
         }
