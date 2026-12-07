@@ -149,3 +149,114 @@ void unpack_combine_recv_addr(const int& packed, int& rank, int& slot, int& chan
 }
 
 }  // namespace deep_ep::elastic
+
+namespace deep_ep::elastic::layout {
+
+// Workspace of the unordered hybrid kernels: the shared layout followed by the small-batch slots
+struct WorkspaceLayoutUnordered : WorkspaceLayout {
+    // Small-batch kernels index their per-channel tails by scale-up rank, capped at 64
+    // (both hybrid kernels static-assert `kNumScaleupRanks <= 64`).
+    static constexpr int kNumMaxSBScaleupRanks = 64;
+
+    using WorkspaceLayout::WorkspaceLayout;
+
+    static int64_t get_num_bytes() {
+        int64_t num_bytes = WorkspaceLayout::get_num_bytes();
+
+        // Small-batch hybrid kernels (no entry/exit barriers). Every slot that a peer writes and
+        // the owner later resets exists once per iteration parity, so a peer running one
+        // iteration ahead can never collide with the owner's reset. Dispatch slots alternate with
+        // the dispatch iteration, combine slots with the combine iteration.
+        // Scale-out notify recv counts (rank + expert), 2 parities
+        num_bytes += 2 * (kNumMaxRanks + kNumMaxExperts) * sizeof(int);
+        // Dispatch linked-list tails (forwarder -> peer epilogue), 2 parities
+        num_bytes += 2 * kNumMaxChannels * kNumMaxSBScaleupRanks * sizeof(int);
+        // Combine scale-up tails, 2 parities
+        num_bytes += 2 * kNumMaxChannels * kNumMaxSBScaleupRanks * sizeof(int);
+        // Dispatch done flags (monotonic iteration epochs), one per scale-up peer
+        num_bytes += kNumMaxSBScaleupRanks * sizeof(int);
+        // Scale-out notify send counts (rank + expert), 2 parities: the dispatch two calls later
+        // is the next writer of a parity, so its count puts never need a flush before exit
+        num_bytes += 2 * (kNumMaxRanks + kNumMaxExperts) * sizeof(int);
+        // Call sequence of the small-batch dispatch and combine (completed count and current call)
+        num_bytes += 4 * sizeof(int);
+
+        return num_bytes;
+    }
+
+    // Small-batch regions (appended after the base layout's AGRS signals, see `get_num_bytes`)
+    __forceinline__ __device__ __host__ int* get_sb_scaleout_count_base_ptr(const int& parity) const {
+        const auto base_ptr = math::advance_ptr<int>(
+            get_agrs_session_signal_ptr(0), kNumMaxRanks * sizeof(int));
+        return base_ptr + parity * (kNumMaxRanks + kNumMaxExperts);
+    }
+
+    // Same indexing as the recv side of `get_scaleout_rank_count_ptr` / `get_scaleout_expert_count_ptr`
+    __forceinline__ __device__ __host__ int* get_sb_scaleout_rank_count_ptr(
+        const int& parity, const int& scaleout_rank_idx = 0, const int& scaleup_rank_idx = 0) const {
+        return get_sb_scaleout_count_base_ptr(parity) + scaleout_rank_idx * num_scaleup_ranks + scaleup_rank_idx;
+    }
+
+    __forceinline__ __device__ __host__ int* get_sb_scaleout_expert_count_ptr(
+        const int& parity, const int& scaleout_rank_idx = 0, const int& expert_idx = 0) const {
+        return get_sb_scaleout_count_base_ptr(parity) + num_ranks +
+            scaleout_rank_idx * (num_scaleup_ranks * num_experts_per_rank) + expert_idx;
+    }
+
+    __forceinline__ __device__ __host__ int* get_sb_dispatch_ll_tail_ptr(
+        const int& parity, const int& channel_idx, const int& scaleup_rank_idx) const {
+        const auto base_ptr = get_sb_scaleout_count_base_ptr(2);
+        return base_ptr + parity * (kNumMaxChannels * kNumMaxSBScaleupRanks) +
+            channel_idx * num_scaleup_ranks + scaleup_rank_idx;
+    }
+
+    __forceinline__ __device__ __host__ int* get_sb_combine_tail_ptr(
+        const int& parity, const int& channel_idx, const int& scaleup_rank_idx) const {
+        const auto base_ptr = get_sb_dispatch_ll_tail_ptr(2, 0, 0);
+        return base_ptr + parity * (kNumMaxChannels * kNumMaxSBScaleupRanks) +
+            channel_idx * num_scaleup_ranks + scaleup_rank_idx;
+    }
+
+    // Written (NVLink `st.release`) by scale-up peer j with its dispatch iteration when its
+    // forwarding is complete; polled by the copy epilogue instead of the exit barrier.
+    __forceinline__ __device__ __host__ int* get_sb_dispatch_done_flag_ptr(const int& scaleup_rank_idx) const {
+        return get_sb_combine_tail_ptr(2, 0, 0) + scaleup_rank_idx;
+    }
+
+    // Send side of the scale-out notify counts, laid out like `get_scaleout_rank_expert_count_ptr<true>`
+    __forceinline__ __device__ __host__ int* get_sb_scaleout_count_send_base_ptr(const int& parity) const {
+        // (no `const int&` on the static member: device code cannot bind a reference to it)
+        return get_sb_combine_tail_ptr(2, 0, 0) + static_cast<int>(kNumMaxSBScaleupRanks) +
+            parity * (kNumMaxRanks + kNumMaxExperts);
+    }
+
+    // Call sequence of the small-batch kernels (`kind` 0 = dispatch, 1 = combine), kept in device
+    // memory because a kernel argument is frozen by CUDA graph capture. `get_sb_seq_done_ptr` holds
+    // the number of completed calls: the kernel uses that plus one as its sequence (a plain load,
+    // nothing else writes the word while it runs) and the call's epilogue, which runs after the
+    // kernel and before the next call, stores the sequence it saw. The copy epilogue takes it from
+    // the done flag; the combine leaves it in `get_sb_seq_cur_ptr` for the reduce epilogue
+    __forceinline__ __device__ __host__ int* get_sb_seq_done_ptr(const int& kind) const {
+        return get_sb_scaleout_count_send_base_ptr(2) + kind;
+    }
+
+    __forceinline__ __device__ __host__ int* get_sb_seq_cur_ptr(const int& kind) const {
+        return get_sb_scaleout_count_send_base_ptr(2) + 2 + kind;
+    }
+};
+
+#ifdef __CUDACC__
+// This call's sequence (see `get_sb_seq_done_ptr`): a plain load, the word changes only between
+// kernels
+__forceinline__ __device__ int sb_read_seq(const WorkspaceLayoutUnordered& workspace_layout, const int& kind) {
+    int done;
+    asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];" : "=r"(done) : "l"(workspace_layout.get_sb_seq_done_ptr(kind)) : "memory");
+    return done + 1;
+}
+
+__forceinline__ __device__ void sb_store_seq_word(int* ptr, const int& value) {
+    asm volatile("st.relaxed.gpu.global.s32 [%0], %1;" :: "l"(ptr), "r"(value) : "memory");
+}
+#endif
+
+}  // namespace deep_ep::elastic::layout
