@@ -10,6 +10,9 @@
 //
 // THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+#include <optional>
+
+#include "small_batch_unordered.hpp"
 
 namespace deep_ep::elastic {
 
@@ -29,6 +32,8 @@ struct UnorderedDispatchExtendedArgs {
     bool allow_multiple_reduction;
     // Expanded dispatch, selects the `token_map_at_dispatch` slot numbering
     bool do_expand;
+    // Small-batch variant, see `hybrid_dispatch_unordered_sb.cuh`. The buffer decides it from its capacity
+    std::optional<UnorderedSmallBatchArgs> use_unordered_small_batch;
 };
 
 }  // namespace deep_ep::elastic

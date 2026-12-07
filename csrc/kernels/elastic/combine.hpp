@@ -73,6 +73,9 @@ public:
                                     args.num_experts,
                                     args.num_topk,
                                     args.num_qps, args.num_timeout_cycles);
+        } else if (args.unordered.has_value() and args.unordered->use_unordered_small_batch) {
+            header_name = "hybrid_combine_unordered_sb";
+            func_name = get_small_batch_combine_func_name(args);
         } else {
             header_name = args.unordered.has_value() ? "hybrid_combine_unordered" : "hybrid_combine";
             func_name = fmt::format("{}<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}{}>",
@@ -120,6 +123,8 @@ static void __instantiate_kernel() {{
                                                      args.buffer, args.workspace,
                                                      args.scaleout_rank_idx, args.scaleup_rank_idx,
                                                      args.num_reduced_tokens));
+        } else if (args.unordered->use_unordered_small_batch) {
+            launch_small_batch_combine(kernel, config, args);
         } else {
             EP_CUDA_UNIFIED_CHECK(jit::launch_kernel(kernel, config,
                                                      args.x, args.topk_weights,
@@ -174,6 +179,12 @@ static void* launch_combine(void* x,
         EP_HOST_ASSERT(num_channels / num_sms <= 16);
 
         num_scaleup_warps = num_forward_warps = num_channels / num_sms;
+        // Small batch runs one proxy warp per channel and several scale-up warps per channel
+        const bool use_unordered_small_batch = unordered != nullptr and unordered->use_unordered_small_batch.has_value();
+        if (use_unordered_small_batch)
+            num_scaleup_warps *= get_small_batch_scaleup_warps_per_channel(
+                token_layout, num_forward_warps, num_smem_bytes, num_forward_warps,
+                num_scaleout_ranks, num_scaleup_ranks, (num_max_tokens_per_rank + num_channels - 1) / num_channels);
 
         if (unordered == nullptr) {
             num_warps = num_scaleup_warps + num_forward_warps;
@@ -182,6 +193,8 @@ static void* launch_combine(void* x,
         } else {
             const auto num_data_warps = num_scaleup_warps + num_forward_warps;
             num_warps = num_data_warps + 1;
+            if (use_unordered_small_batch)
+                num_warps = num_data_warps + num_forward_warps;
             EP_HOST_ASSERT(num_warps * 32 <= 1024 and
                            "combine warp count (scale-up + forward + proxy) exceeds the "
                            "1024-thread block limit; use at least num_channels / 15 SMs");
@@ -190,6 +203,9 @@ static void* launch_combine(void* x,
             const int64_t tma_smem_bytes = static_cast<int64_t>(num_data_warps) * token_layout.get_num_bytes<true>();
             const int64_t proxy_ring_bytes = deep_ep::elastic::ProxyRingLayout::get_num_bytes(
                 num_forward_warps, deep_ep::elastic::kProxyRingDepthDefault);
+            const int64_t use_unordered_small_batch_ring_bytes = deep_ep::elastic::ProxyRingLayout::get_num_bytes(
+                num_forward_warps, deep_ep::elastic::kProxyRingDepthSmallBatch);
+            EP_HOST_ASSERT(not use_unordered_small_batch or tma_smem_bytes + use_unordered_small_batch_ring_bytes <= num_smem_bytes);
             EP_HOST_ASSERT(tma_smem_bytes + proxy_ring_bytes <= num_smem_bytes and
                            "Combine TMA buffers + proxy rings exceed per-block shared memory");
         }
@@ -268,6 +284,8 @@ public:
     };
 
     static std::string generate_impl(const Args& args) {
+        if (args.unordered.has_value() and args.unordered->use_unordered_small_batch)
+            return get_small_batch_reduce_epilogue_code(args);
         return fmt::format(R"(
 #include <deep_ep/impls/{}>
 
@@ -290,6 +308,8 @@ static void __instantiate_kernel() {{
     }
 
     static void launch_impl(const jit::KernelHandle& kernel, const jit::LaunchConfigHandle& config, Args args) {
+        if (args.unordered.has_value() and args.unordered->use_unordered_small_batch)
+            return launch_small_batch_reduce_epilogue(kernel, config, args);
         if (args.unordered.has_value()) {
             EP_CUDA_UNIFIED_CHECK(jit::launch_kernel(kernel, config,
                                                      args.combined_x,
