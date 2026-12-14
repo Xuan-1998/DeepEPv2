@@ -15,6 +15,7 @@
 #include <nccl.h>
 #include <nccl_device.h>
 
+#include <cuda/ptx>
 #include <deep_ep/common/comm.cuh>
 #include <deep_ep/common/qp_mapping_unordered.cuh>
 
@@ -45,6 +46,45 @@ __device__ __forceinline__ int64_t signal_delta(const uint64_t& signal, const ui
     constexpr int64_t kRange = int64_t{1} << kNumSignalBits;
     const int64_t diff = static_cast<int64_t>((signal - base) & (kRange - 1));
     return diff < kRange / 2 ? diff : diff - kRange;
+}
+
+static constexpr int kSyncDelayDispatchEntry = 0;
+static constexpr int kSyncDelayDispatchBody = 1;
+static constexpr int kSyncDelayDispatchExit = 2;
+static constexpr int kSyncDelayCombineEntry = 3;
+static constexpr int kSyncDelayCombineBody = 4;
+static constexpr uint64_t kNumMaxSyncDelayNs = 1ull << 20;
+static constexpr uint64_t kSyncDelayOneIn = 8;
+static constexpr int kSyncDelaySeedShift = 20;
+
+template <int kSite>
+static __device__ unsigned int sync_delay_engaged = 0;
+
+// MurmurHash3's 64-bit finalizer over the three values
+__device__ __forceinline__ uint64_t hash_u64(const uint64_t& a, const uint64_t& b, const uint64_t& c) {
+    auto bits = a * 0x9e3779b97f4a7c15ull + b * 0xbf58476d1ce4e5b9ull + c;
+    bits = (bits ^ (bits >> 33)) * 0xff51afd7ed558ccdull;
+    bits = (bits ^ (bits >> 33)) * 0xc4ceb9fe1a85ec53ull;
+    return bits ^ (bits >> 33);
+}
+
+template <int kSite>
+__device__ __forceinline__ void sync_delay(const int& rank_idx) {
+    const auto engaged = ptx::ld_volatile<unsigned int>(&sync_delay_engaged<kSite>);
+    const auto start = cuda::ptx::get_sreg_globaltimer();
+    const auto window = start >> kSyncDelaySeedShift;
+    const auto draw = hash_u64(window, rank_idx, kSite);
+    const auto num_ns = draw % kSyncDelayOneIn == 0 ? (draw / kSyncDelayOneIn) % kNumMaxSyncDelayNs : 0;
+    if (num_ns > 0 and engaged == 0 and atomicExch(&sync_delay_engaged<kSite>, 1u) == 0)
+        printf("DeepEP sync delay engaged: %s, first delay: %llu ns\n",
+               kSite == kSyncDelayDispatchEntry      ? "dispatch entry"
+                   : kSite == kSyncDelayDispatchBody ? "dispatch body"
+                   : kSite == kSyncDelayDispatchExit ? "dispatch exit"
+                   : kSite == kSyncDelayCombineEntry ? "combine entry"
+                                                     : "combine body",
+               static_cast<unsigned long long>(num_ns));
+    while (cuda::ptx::get_sreg_globaltimer() - start < num_ns)
+        ;
 }
 
 template <int64_t kNumTimeoutCycles, typename gin_t, typename coop_t>
