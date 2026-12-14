@@ -38,7 +38,8 @@ static int get_debug_check_mask() {
         // `debug_check_names` expands "1" and "all" to the names of `compiled.cuh` only
         if (value == "1" or value == "all")
             for (const auto& check: kUnorderedDebugCheckNames)
-                result |= check.bit;
+                if ((check.bit & kUnorderedDebugChecksByNameOnly) == 0)
+                    result |= check.bit;
         for (const auto& name: debug_check_names(value))
             result |= unordered_debug_check_bit(name);
         return result;

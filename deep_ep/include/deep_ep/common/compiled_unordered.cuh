@@ -18,8 +18,12 @@ namespace deep_ep {
 // `compiled.cuh` and take the bits after them
 constexpr int kDebugCheckTokens = 1 << 1;   // Scan each token in the dispatch and combine epilogues
 constexpr int kDebugCheckTokenSync = 1 << 2;   // Check the GIN signals at the entry of the unordered kernels
+constexpr int kDebugCheckSyncDelay = 1 << 4;
+// `1` and `all` leave these checks off, as they change the timing of the kernels
+constexpr int kUnorderedDebugChecksByNameOnly = kDebugCheckSyncDelay;
 
 constexpr DebugCheckName kUnorderedDebugCheckNames[] = {{"token_integrity", kDebugCheckTokens},
-                                                       {"token_sync", kDebugCheckTokenSync}};
+                                                       {"token_sync", kDebugCheckTokenSync},
+                                                       {"sync_delay", kDebugCheckSyncDelay}};
 
 } // namespace deep_ep
