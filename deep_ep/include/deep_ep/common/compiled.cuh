@@ -74,13 +74,14 @@ constexpr int kDebugCheckGinQueue = 1 << 0;
 constexpr bool kReportGinQueue = (kDebugChecks & kDebugCheckGinQueue) != 0;
 constexpr int kDebugCheckTokens = 1 << 1;   // Scan each token in the dispatch and combine epilogues
 constexpr int kDebugCheckTokenSync = 1 << 2;   // Check the GIN signals at the entry of the unordered kernels
+constexpr int kDebugCheckSyncDelay = 1 << 3;
 
 struct DebugCheckName {
     const char* name;
     int bit;
 };
 constexpr DebugCheckName kDebugCheckNames[] = {{"queue", kDebugCheckGinQueue}, {"token_integrity", kDebugCheckTokens},
-                                              {"token_sync", kDebugCheckTokenSync}};
+                                              {"token_sync", kDebugCheckTokenSync}, {"sync_delay", kDebugCheckSyncDelay}};
 
 template <int kNumBits> struct int_with_bits;
 template <> struct int_with_bits<8>  { using type = int8_t;  };
