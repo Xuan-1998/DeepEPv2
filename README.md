@@ -411,6 +411,8 @@ sudo mlxconfig -y -d mlx5_$i set PCI_ATOMIC_MODE=4
 - `EP_HYBRID_KERNEL=ordered`. Assumes the network delivers data in order, and is built around NCCL GIN strong signals.
 - `EP_HYBRID_KERNEL=unordered` (default). Makes no assumption about delivery order, and is built around NCCL GIN weak signals. Requires NCCL 2.31.2 or later.
 
+With `unordered`, a buffer that leaves `num_allocated_qps` at 0 starts with 13 GIN contexts, which gives a kernel on up to 12 SMs one data context per SM. If the buffer spans several nodes and has no CPU segment, its first dispatch re-creates the runtime with `num_sms + 1` contexts when that is more than 13 and at most `min(256 // (num_nodes + 1), 41)`, the most the GIN QP budget holds for that node count. The count then stays for the lifetime of the buffer. Pass `num_allocated_qps` to choose the count yourself.
+
 ## Running on AWS EFA
 
 On EFA the traffic is carried by an NCCL GIN backend provided by the [aws-ofi-nccl](https://github.com/aws/aws-ofi-nccl) plugin. Two backends are available:
